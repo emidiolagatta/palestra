@@ -1,0 +1,27 @@
+name: prenota
+on:
+  schedule:
+    - cron: "*/15 5-20 * * *"
+  workflow_dispatch:
+concurrency:
+  group: prenota
+  cancel-in-progress: false
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install requests
+      - name: Scrivi orari
+        env:
+          ORARI_JSON: ${{ secrets.ORARI_JSON }}
+        run: printf '%s' "$ORARI_JSON" > orari.json
+      - name: Prenota
+        env:
+          PALESTRA_MAIL: ${{ secrets.PALESTRA_MAIL }}
+          PALESTRA_PASS: ${{ secrets.PALESTRA_PASS }}
+        run: python prenota.py
