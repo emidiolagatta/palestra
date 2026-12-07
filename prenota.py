@@ -1,4 +1,4 @@
-import os, re, sys, json, time, copy, argparse, requests
+import os, re, sys, json, time, copy, html, argparse, requests
 from datetime import datetime, date, timedelta
 from zoneinfo import ZoneInfo
 
@@ -13,28 +13,47 @@ FINE = date(2099, 12, 31)
 DRY = False
 MEM = {"msg_id": None, "st": None}
 
-AIUTO = """Comandi:
-/stato - prenotazioni, pause e scadenza
-/pausa 24/12 06/01 - sospende dal... al... (con una sola data: solo quel giorno; senza date: da oggi fino a /riprendi)
-/riprendi - toglie tutte le pause (/riprendi 2 toglie solo la numero 2)
-/orari - mostra i tuoi orari
-/orario lun 20:30,13:30 - orari preferiti di un giorno, in ordine di preferenza (altro corso: /orario mer 19:00 WEIGHTLIFTING)
-/togli lun - non prenota più quel giorno
-/disdici 07/12 - disdice una prenotazione fatta dal bot
-/scadenza 31/01/2027 - imposta la scadenza dell'abbonamento"""
+TASTIERA = {"keyboard": [
+    [{"text": "📋 Stato"}, {"text": "🗓 Orari"}, {"text": "💳 Abbonamento"}],
+    [{"text": "⏸ Oggi"}, {"text": "⏸ Domani"}, {"text": "⏸ Settimana"}],
+    [{"text": "⏸ A oltranza"}, {"text": "▶️ Riprendi"}, {"text": "🔄 Rinnovato"}],
+    [{"text": "❓ Aiuto"}],
+], "resize_keyboard": True, "is_persistent": True}
 
-TASTIERA_RAPIDA = {
-    "keyboard": [
-        [{"text": "/stato"}, {"text": "/orari"}],
-        [{"text": "/pausa"}, {"text": "/riprendi"}],
-        [{"text": "/aiuto"}],
-    ],
-    "resize_keyboard": True,
-    "is_persistent": True,
-    "input_field_placeholder": "Scegli un comando o scrivi...",
-}
+
+def norm(t):
+    return t.replace("\ufe0f", "").strip()
+
+
+BOTTONI = {norm(k): v for k, v in {
+    "📋 Stato": "/stato", "🗓 Orari": "/orari", "💳 Abbonamento": "/abbonamento",
+    "⏸ Oggi": "/pausa oggi", "⏸ Domani": "/pausa domani", "⏸ Settimana": "/pausa settimana",
+    "⏸ A oltranza": "/pausa", "▶️ Riprendi": "/riprendi", "🔄 Rinnovato": "/rinnovato",
+    "❓ Aiuto": "/aiuto",
+}.items()}
+
+AIUTO = """🤖 <b>Comandi</b>
+📋 <b>/stato</b> · 🗓 <b>/orari</b> · 💳 <b>/abbonamento</b>
+⏸ <b>/pausa</b> [oggi | domani | settimana | gg/mm [gg/mm]]
+▶️ <b>/riprendi</b> [N]
+🗓 <b>/orario</b> lun 20:30,13:30 [corso]
+🗑 <b>/togli</b> lun
+❌ <b>/disdici</b> gg/mm
+💳 <b>/scadenza</b> gg/mm · 🔄 <b>/rinnovato</b>
+
+Per le azioni rapide usa i tasti qui sotto.
+⏱ Rispondo entro ~15 min."""
+
 
 # ---------- Telegram ----------
+def esc(x):
+    return html.escape(str(x), quote=False)
+
+
+def b(x):
+    return f"<b>{esc(x)}</b>"
+
+
 def tg(metodo, **p):
     if not (TG_TOKEN and TG_CHAT):
         return None
@@ -47,10 +66,14 @@ def tg(metodo, **p):
         return None
 
 
+def invia(testo):
+    tg("sendMessage", chat_id=TG_CHAT, text=testo, parse_mode="HTML", reply_markup=TASTIERA)
+
+
 def avvisa(testo):
-    print(f"[telegram] {testo}")
+    print("[telegram] " + re.sub(r"<[^>]+>", "", html.unescape(testo)).replace("\n", " | "))
     if not DRY:
-        tg("sendMessage", chat_id=TG_CHAT, text=testo)
+        invia(testo)
 
 
 def una_volta(st, chiave, testo):
@@ -65,7 +88,8 @@ def completa(st):
     st.setdefault("orari", [])
     st.setdefault("pause", [])
     st.setdefault("scadenza", None)
-    st.setdefault("avvisi", [])
+    st.setdefault("giorno", None)
+    st.setdefault("avvisi_scad", [])
     st.setdefault("prenotate", {})
     st.setdefault("avvisati", [])
     return st
@@ -126,12 +150,13 @@ def leggi_comandi():
     for u in r["result"]:
         ultimo = u["update_id"]
         m = u.get("message") or {}
-        if str(m.get("chat", {}).get("id")) == TG_CHAT and m.get("text"):
-            out.append(m["text"].strip())
+        t = (m.get("text") or "").strip()
+        if t and str(m.get("chat", {}).get("id")) == TG_CHAT:
+            out.append(t)
     return out, ultimo
 
 
-# ---------- Date ----------
+# ---------- Date e abbonamento ----------
 def fd(d):
     return f"{NOMI_G[d.weekday()]} {d:%d/%m}"
 
@@ -149,14 +174,57 @@ def pdata(t, oggi):
 def descr(p):
     dal, al = date.fromisoformat(p["dal"]), date.fromisoformat(p["al"])
     if al == FINE:
-        return f"da {fd(dal)} fino a nuovo avviso"
+        return f"da {b(fd(dal))} a oltranza"
     if dal == al:
-        return f"solo {fd(dal)}"
-    return f"dal {fd(dal)} al {fd(al)}"
+        return f"solo {b(fd(dal))}"
+    return f"{b(fd(dal))} → {b(fd(al))}"
 
 
 def in_pausa(st, d):
     return any(date.fromisoformat(p["dal"]) <= d <= date.fromisoformat(p["al"]) for p in st["pause"])
+
+
+def aggiungi_mese(d, giorno):
+    y, m = (d.year + 1, 1) if d.month == 12 else (d.year, d.month + 1)
+    primo_succ = date(y + 1, 1, 1) if m == 12 else date(y, m + 1, 1)
+    ultimo = (primo_succ - timedelta(days=1)).day
+    return date(y, m, min(giorno, ultimo))
+
+
+def prossima_scadenza(st, oggi):
+    if not st["scadenza"]:
+        return None
+    scad = date.fromisoformat(st["scadenza"])
+    giorno = st.get("giorno") or scad.day
+    while scad < oggi:
+        scad = aggiungi_mese(scad, giorno)
+    return scad
+
+
+def quando(g):
+    return "<b>oggi</b>" if g == 0 else "<b>domani</b>" if g == 1 else f"tra <b>{g} giorni</b>"
+
+
+def riga_abb(st, oggi):
+    scad = prossima_scadenza(st, oggi)
+    if not scad:
+        return "💳 <b>Abbonamento</b>: scadenza non impostata → /scadenza gg/mm"
+    return f"💳 <b>Abbonamento</b>: scade {quando((scad - oggi).days)} ({scad:%d/%m})"
+
+
+def promemoria_scadenza(st, oggi):
+    scad = prossima_scadenza(st, oggi)
+    if not scad:
+        return
+    g = (scad - oggi).days
+    due = [x for x in (7, 1, 0) if g <= x]
+    if not due or f"{scad.isoformat()}:{min(due)}" in st["avvisi_scad"]:
+        return
+    avvisa(f"⏰ <b>Abbonamento</b>: scade {quando(g)} ({scad:%d/%m}) 💳")
+    for x in due:
+        k = f"{scad.isoformat()}:{x}"
+        if k not in st["avvisi_scad"]:
+            st["avvisi_scad"].append(k)
 
 
 # ---------- Palestra ----------
@@ -233,7 +301,8 @@ def tenta(s, sess, sede, o, d):
 
 def prova_giorno(s, sess, sede, d, cands, a, st):
     for o in cands:
-        nome = f"{fd(d)} {o['orario_inizio']} {o['nome_corso'].strip()}"
+        corso = o["nome_corso"].strip()
+        nome = f"{fd(d)} {o['orario_inizio']} {corso}"
         stt, apre = stato(o)
         if stt == "apre":
             attesa = (apre - datetime.now(TZ)).total_seconds()
@@ -254,12 +323,12 @@ def prova_giorno(s, sess, sede, d, cands, a, st):
         ok, idp, msg = tenta(s, sess, sede, o, d)
         if ok:
             if idp:
-                st["prenotate"][d.isoformat()] = {"id": str(idp), "nome": f"{o['nome_corso'].strip()} {o['orario_inizio']}"}
+                st["prenotate"][d.isoformat()] = {"id": str(idp), "nome": f"{corso} {o['orario_inizio']}"}
             salva_stato(st)
-            avvisa(f"✅ Prenotata: {nome}")
+            avvisa(f"✅ <b>Prenotato</b>: {b(fd(d))} · {esc(o['orario_inizio'])} · {esc(corso)} 💪")
             return sess, sede, "prenotata"
         una_volta(st, f"{d.isoformat()}:fail:{o['orario_inizio']}",
-                  f"⚠️ Non sono riuscito a prenotare {nome}: {msg}")
+                  f"⚠️ <b>Prenotazione non riuscita</b>: {b(fd(d))} · {esc(o['orario_inizio'])} · {esc(corso)}\n{esc(msg)}")
     return sess, sede, "nessuno"
 
 
@@ -269,26 +338,24 @@ def prenotazioni_future(ctx):
             for g in ctx["giorni"] for o in g["orari_giorno"] if prenotata(o)]
 
 
+def riga_pren(d, o):
+    return f"• {b(fd(d))} · {esc(o['orario_inizio'])} · {esc(o['nome_corso'].strip())}"
+
+
 def righe_orari(st):
     if not st["orari"]:
-        return ["(nessun orario impostato)"]
-    return [f"• {v['giorno']} {v['corso']}: {', '.join(v['ore'])}" for v in st["orari"]]
+        return ["• nessuno (usa /orario)"]
+    return [f"• {b(v['giorno'])} {esc(v['corso'])}: {' › '.join(esc(x) for x in v['ore'])}" for v in st["orari"]]
 
 
 def riepilogo(st, ctx):
-    righe = ["Prenotazioni (prossimi 7 giorni):"]
-    pren = prenotazioni_future(ctx)
-    righe += [f"• {fd(d)} {o['orario_inizio']} {o['nome_corso'].strip()}" for d, o in pren] or ["• nessuna"]
-    righe.append("")
-    righe.append("Pause:")
-    righe += [f"{i}. {descr(p)}" for i, p in enumerate(st["pause"], 1)] or ["• nessuna"]
-    righe.append("")
-    if st["scadenza"]:
-        scad = date.fromisoformat(st["scadenza"])
-        righe.append(f"Abbonamento: scade il {scad:%d/%m/%Y} (tra {(scad - ctx['oggi']).days} giorni)")
-    else:
-        righe.append("Abbonamento: scadenza non impostata (/scadenza gg/mm/aaaa)")
-    return "\n".join(righe)
+    oggi = ctx["oggi"]
+    r = ["📋 <b>Stato</b>", "", "🏋️ <b>Prenotazioni</b> (7 giorni)"]
+    r += [riga_pren(d, o) for d, o in prenotazioni_future(ctx)] or ["• nessuna"]
+    r += ["", "⏸ <b>Pause</b>"]
+    r += [f"{i}. {descr(p)}" for i, p in enumerate(st["pause"], 1)] or ["• nessuna"]
+    r += ["", riga_abb(st, oggi)]
+    return "\n".join(r)
 
 
 def esegui(testo, st, ctx, s):
@@ -301,9 +368,18 @@ def esegui(testo, st, ctx, s):
             return AIUTO
         if cmd == "/stato":
             return riepilogo(st, ctx)
+        if cmd == "/abbonamento":
+            return riga_abb(st, oggi) + "\nTocca <b>🔄 Rinnovato</b> quando rinnovi."
         if cmd == "/pausa":
+            a0 = args[0].lower() if args else ""
             if not args:
                 dal, al = oggi, FINE
+            elif a0 == "oggi":
+                dal = al = oggi
+            elif a0 == "domani":
+                dal = al = oggi + timedelta(days=1)
+            elif a0 == "settimana":
+                dal, al = oggi, oggi + timedelta(days=6 - oggi.weekday())
             else:
                 dal = pdata(args[0], oggi)
                 al = pdata(args[1], oggi) if len(args) > 1 else dal
@@ -313,22 +389,24 @@ def esegui(testo, st, ctx, s):
             if p not in st["pause"]:
                 st["pause"].append(p)
             st["pause"].sort(key=lambda x: x["dal"])
-            msg = f"Pausa impostata: {descr(p)}. Non prenoto lezioni in quel periodo."
+            msg = f"⏸ <b>Pausa attiva</b>: {descr(p)}"
             gia = [(d, o) for d, o in prenotazioni_future(ctx) if dal <= d <= al]
             if gia:
-                msg += "\n\nHai già prenotato:\n" + "\n".join(
-                    f"• {fd(d)} {o['orario_inizio']} {o['nome_corso'].strip()}" for d, o in gia)
-                msg += "\nNon le disdico da solo: usa /disdici gg/mm."
+                msg += "\n\n⚠️ Hai già prenotato:\n" + "\n".join(riga_pren(d, o) for d, o in gia)
+                msg += "\nPer disdire: /disdici gg/mm"
             return msg
         if cmd == "/riprendi":
             if args:
-                p = st["pause"].pop(int(args[0]) - 1)
-                return f"Tolta la pausa: {descr(p)}."
+                i = int(args[0])
+                if not 1 <= i <= len(st["pause"]):
+                    raise ValueError
+                p = st["pause"].pop(i - 1)
+                return f"▶️ <b>Pausa tolta</b>: {descr(p)}"
             n = len(st["pause"])
             st["pause"] = []
-            return f"Tolte {n} pause. Le prenotazioni riprendono."
+            return f"▶️ <b>Pause tolte</b> ({n}). Riprendo a prenotare 💪" if n else "▶️ Nessuna pausa attiva."
         if cmd == "/orari":
-            return "I tuoi orari:\n" + "\n".join(righe_orari(st))
+            return "🗓 <b>I tuoi orari</b> (in ordine di preferenza)\n" + "\n".join(righe_orari(st))
         if cmd == "/orario":
             g = args[0].lower()[:3]
             if g not in GIORNI:
@@ -341,58 +419,55 @@ def esegui(testo, st, ctx, s):
                            if not (v["giorno"][:3].lower() == g and v["corso"].lower() == corso.lower())]
             st["orari"].append({"giorno": g, "corso": corso, "ore": ore})
             st["orari"].sort(key=lambda v: GIORNI[v["giorno"][:3].lower()])
-            return "Fatto.\n" + "\n".join(righe_orari(st))
+            return "✅ <b>Orari aggiornati</b>\n" + "\n".join(righe_orari(st))
         if cmd == "/togli":
             g = args[0].lower()[:3]
+            if g not in GIORNI:
+                raise ValueError
             corso = " ".join(args[1:]).lower()
             prima = len(st["orari"])
             st["orari"] = [v for v in st["orari"]
                            if not (v["giorno"][:3].lower() == g and (not corso or v["corso"].lower() == corso))]
-            return f"Tolte {prima - len(st['orari'])} voci.\n" + "\n".join(righe_orari(st))
+            return f"🗑 <b>Tolte {prima - len(st['orari'])}</b> voci\n" + "\n".join(righe_orari(st))
         if cmd == "/disdici":
+            if not args:
+                elenco = [f"• {b(fd(date.fromisoformat(k)))} · {esc(v['nome'])}"
+                          for k, v in sorted(st["prenotate"].items())]
+                if not elenco:
+                    return "❌ Nessuna prenotazione da disdire."
+                return "❌ <b>Quale disdico?</b> Scrivi /disdici gg/mm\n" + "\n".join(elenco)
             d = pdata(args[0], oggi)
             info = st["prenotate"].get(d.isoformat())
             if not info:
-                return "Non ho l'id di quella prenotazione (forse fatta a mano). Disdicila dall'app."
+                return "🤷 Non l'ho prenotata io: disdicila dall'app."
             if DRY:
                 return "(dry-run) non disdico"
             j = cancella(s, ctx["sess"], ctx["sede"], info["id"])
             if j.get("status") != 2:
-                return f"Disdetta non riuscita: {j.get('messaggio')}"
+                return f"⚠️ <b>Disdetta non riuscita</b>: {esc(j.get('messaggio'))}"
             del st["prenotate"][d.isoformat()]
             p = {"dal": d.isoformat(), "al": d.isoformat()}
             if p not in st["pause"]:
                 st["pause"].append(p)
                 st["pause"].sort(key=lambda x: x["dal"])
-            return (f"Disdetta {info['nome']} del {fd(d)}. Ho messo in pausa quel giorno "
-                    f"così non la riprenoto (vedi /stato, /riprendi N per toglierla).")
+            return (f"❌ <b>Disdetta</b>: {esc(info['nome'])} · {b(fd(d))}\n"
+                    f"⏸ Giorno in pausa, non la riprenoto (/riprendi per toglierla).")
         if cmd == "/scadenza":
             if not args:
-                return f"Scadenza: {st['scadenza'] or 'non impostata'}"
+                return riga_abb(st, oggi)
             d = pdata(args[0], oggi)
-            st["scadenza"] = d.isoformat()
-            st["avvisi"] = []
-            return f"Scadenza abbonamento: {d:%d/%m/%Y}. Ti avviso 7 giorni prima, il giorno prima e il giorno stesso."
-        return "Comando non riconosciuto. Scrivi /aiuto."
+            st["scadenza"], st["giorno"], st["avvisi_scad"] = d.isoformat(), d.day, []
+            return (f"💳 <b>Scadenza</b>: {d:%d/%m}. Si rinnova ogni mese.\n"
+                    f"Ti avviso a <b>7 giorni</b>, <b>1 giorno</b> e <b>il giorno stesso</b>.")
+        if cmd == "/rinnovato":
+            scad = aggiungi_mese(oggi, oggi.day)
+            st["scadenza"], st["giorno"], st["avvisi_scad"] = scad.isoformat(), oggi.day, []
+            return f"🔄 <b>Rinnovato!</b> Prossima scadenza: <b>{scad:%d/%m}</b> 💳"
+        return "🤔 Non ho capito. Usa i tasti o scrivi /aiuto."
+    except requests.RequestException:
+        return "⚠️ Errore di rete, riprova."
     except (ValueError, IndexError, KeyError):
-        return "Non ho capito. Scrivi /aiuto per vedere gli esempi."
-
-
-def promemoria_scadenza(st, oggi):
-    if not st["scadenza"]:
-        return
-    scad = date.fromisoformat(st["scadenza"])
-    giorni = (scad - oggi).days
-    if giorni < 0:
-        if "scaduto" not in st["avvisi"]:
-            st["avvisi"].append("scaduto")
-            avvisa(f"⛔ L'abbonamento è scaduto il {scad:%d/%m/%Y}. Dopo il rinnovo aggiorna con /scadenza gg/mm/aaaa.")
-        return
-    soglie = [x for x in (7, 1, 0) if giorni <= x]
-    if soglie and min(soglie) not in st["avvisi"]:
-        quando = "oggi" if giorni == 0 else "domani" if giorni == 1 else f"tra {giorni} giorni"
-        avvisa(f"⏰ L'abbonamento scade {quando} ({scad:%d/%m/%Y}).")
-        st["avvisi"] += [x for x in soglie if x not in st["avvisi"]]
+        return "🤔 Non ho capito. Scrivi /aiuto per gli esempi."
 
 
 # ---------- Main ----------
@@ -410,6 +485,7 @@ def main():
     st["pause"] = [p for p in st["pause"] if date.fromisoformat(p["al"]) >= oggi]
     st["prenotate"] = {k: v for k, v in st["prenotate"].items() if k >= (oggi - timedelta(days=1)).isoformat()}
     st["avvisati"] = [k for k in st["avvisati"] if k[:10] >= oggi.isoformat()]
+    st["avvisi_scad"] = [k for k in st["avvisi_scad"] if k[:10] >= (oggi - timedelta(days=40)).isoformat()]
 
     s = requests.Session()
     try:
@@ -417,7 +493,7 @@ def main():
     except RuntimeError as e:
         if st.get("login_ko") != oggi.isoformat():
             st["login_ko"] = oggi.isoformat()
-            avvisa(f"❌ Login alla palestra fallito: {e}. Controlla email e password nei Secrets di GitHub.")
+            avvisa(f"❌ <b>Login fallito</b>: {esc(e)}\nControlla email e password nei Secrets di GitHub.")
             salva_stato(st)
         sys.exit(1)
     st.pop("login_ko", None)
@@ -428,13 +504,9 @@ def main():
     if not DRY:
         comandi, ultimo = leggi_comandi()
         for t in comandi:
+            t = BOTTONI.get(norm(t), t)
             print(f"[comando] {t.split()[0]}")
-            tg(
-                "sendMessage",
-                chat_id=TG_CHAT,
-                text=esegui(t, st, ctx, s),
-                reply_markup=TASTIERA_RAPIDA,
-            )
+            invia(esegui(t, st, ctx, s))
         salva_stato(st)
         if ultimo is not None:
             tg("getUpdates", offset=ultimo + 1, timeout=0)
@@ -464,14 +536,11 @@ def main():
             sess, sede, esito = prova_giorno(s, sess, sede, d, cands, a, st)
             if esito == "nessuno":
                 una_volta(st, f"{d.isoformat()}:nessuno:{v['corso']}",
-                          f"⚠️ {fd(d)}: nessuna lezione {v['corso']} libera negli orari scelti (piene o chiuse). "
-                          f"Continuo a controllare: se si libera un posto lo prendo.")
+                          f"😕 <b>{esc(fd(d))}</b>: nessuna {esc(v['corso'])} libera negli orari scelti.\n"
+                          f"Controllo a ogni giro: se si libera un posto lo prendo.")
 
     salva_stato(st)
 
-
-if __name__ == "__main__":
-    main()
 
 if __name__ == "__main__":
     main()
