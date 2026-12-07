@@ -23,6 +23,16 @@ AIUTO = """Comandi:
 /disdici 07/12 - disdice una prenotazione fatta dal bot
 /scadenza 31/01/2027 - imposta la scadenza dell'abbonamento"""
 
+TASTIERA_RAPIDA = {
+    "keyboard": [
+        [{"text": "/stato"}, {"text": "/orari"}],
+        [{"text": "/pausa"}, {"text": "/riprendi"}],
+        [{"text": "/aiuto"}],
+    ],
+    "resize_keyboard": True,
+    "is_persistent": True,
+    "input_field_placeholder": "Scegli un comando o scrivi...",
+}
 
 # ---------- Telegram ----------
 def tg(metodo, **p):
@@ -419,7 +429,12 @@ def main():
         comandi, ultimo = leggi_comandi()
         for t in comandi:
             print(f"[comando] {t.split()[0]}")
-            tg("sendMessage", chat_id=TG_CHAT, text=esegui(t, st, ctx, s))
+            tg(
+                "sendMessage",
+                chat_id=TG_CHAT,
+                text=esegui(t, st, ctx, s),
+                reply_markup=TASTIERA_RAPIDA,
+            )
         salva_stato(st)
         if ultimo is not None:
             tg("getUpdates", offset=ultimo + 1, timeout=0)
