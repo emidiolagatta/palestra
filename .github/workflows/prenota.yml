@@ -16,12 +16,11 @@ jobs:
         with:
           python-version: "3.12"
       - run: pip install requests
-      - name: Scrivi orari
-        env:
-          ORARI_JSON: ${{ secrets.ORARI_JSON }}
-        run: printf '%s' "$ORARI_JSON" > orari.json
       - name: Prenota
         env:
           PALESTRA_MAIL: ${{ secrets.PALESTRA_MAIL }}
           PALESTRA_PASS: ${{ secrets.PALESTRA_PASS }}
+          ORARI_JSON: ${{ secrets.ORARI_JSON }}
+          TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
         run: python prenota.py
