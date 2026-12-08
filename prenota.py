@@ -11,6 +11,8 @@ TG_CHAT = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
 PREFISSO = "STATO\n"
 FINE = date(2099, 12, 31)
 DRY = False
+MERGE = True
+CHIAVI_BOT = ("prenotate", "avvisati", "avvisi_scad", "login_ko")
 MEM = {"msg_id": None, "st": None}
 
 TASTIERA = {"keyboard": [
@@ -42,7 +44,7 @@ AIUTO = """🤖 <b>Comandi</b>
 💳 <b>/scadenza</b> gg/mm · 🔄 <b>/rinnovato</b>
 
 Per le azioni rapide usa i tasti qui sotto.
-⏱ Rispondo entro ~15 min."""
+⏱ Rispondo entro ~1 minuto: aspetta la risposta prima del tasto successivo."""
 
 
 # ---------- Telegram ----------
@@ -105,6 +107,18 @@ def stato_iniziale():
     return completa({"orari": cfg.get("orari", []), "pause": cfg.get("pause", [])})
 
 
+def stato_remoto():
+    r = tg("getChat", chat_id=TG_CHAT)
+    pm = ((r or {}).get("result") or {}).get("pinned_message") or {}
+    t = pm.get("text", "")
+    if t.startswith(PREFISSO):
+        try:
+            return completa(json.loads(t[len(PREFISSO):])), pm["message_id"]
+        except ValueError:
+            pass
+    return None, None
+
+
 def carica_stato():
     if TG_TOKEN and TG_CHAT:
         r = tg("getChat", chat_id=TG_CHAT)
@@ -124,7 +138,23 @@ def carica_stato():
 
 
 def salva_stato(st):
-    if DRY or not (TG_TOKEN and TG_CHAT) or st == MEM["st"]:
+    if DRY or not (TG_TOKEN and TG_CHAT):
+        return
+    if MERGE:
+        # run di prenotazione: scrivo solo le mie voci sopra lo stato più recente,
+        # così non cancello pause e orari cambiati nel frattempo dai comandi
+        remoto, mid = stato_remoto()
+        if remoto is not None:
+            nuovo = copy.deepcopy(remoto)
+            for k in CHIAVI_BOT:
+                if k in st:
+                    nuovo[k] = st[k]
+                else:
+                    nuovo.pop(k, None)
+            MEM["msg_id"], MEM["st"] = mid, remoto
+            st.clear()
+            st.update(nuovo)
+    if st == MEM["st"]:
         return
     testo = PREFISSO + json.dumps(st, ensure_ascii=False, separators=(",", ":"))
     ok = False
@@ -143,6 +173,9 @@ def salva_stato(st):
 
 
 def leggi_comandi():
+    cmd = os.environ.get("COMANDO", "").strip()
+    if cmd:  # arrivato dal Worker tramite il workflow "comandi"
+        return [cmd], None
     r = tg("getUpdates", timeout=0, allowed_updates=["message"])
     out, ultimo = [], None
     if not r:
@@ -314,6 +347,10 @@ def prova_giorno(s, sess, sede, d, cands, a, st):
                 return sess, sede, "attesa"
             time.sleep(max(0, attesa))
             sess, sede = login(s)
+            salva_stato(st)  # rinfresca pause e orari cambiati durante l'attesa
+            if in_pausa(st, d):
+                print(f"[messa in pausa durante l'attesa] {nome}")
+                return sess, sede, "attesa"
         elif stt in ("piena", "chiusa"):
             print(f"[{stt}, provo la successiva] {nome}")
             continue
@@ -472,12 +509,14 @@ def esegui(testo, st, ctx, s):
 
 # ---------- Main ----------
 def main():
-    global DRY
+    global DRY, MERGE
     ap = argparse.ArgumentParser()
     ap.add_argument("--wait", type=int, default=16, help="minuti massimi di attesa per l'apertura")
     ap.add_argument("--dry-run", action="store_true", help="non prenota, non scrive su Telegram")
+    ap.add_argument("--solo-comandi", action="store_true", help="esegue solo il comando ricevuto e risponde")
     a = ap.parse_args()
     DRY = a.dry_run
+    MERGE = not a.solo_comandi
 
     st = carica_stato()
     now = datetime.now(TZ)
@@ -503,6 +542,8 @@ def main():
 
     if not DRY:
         comandi, ultimo = leggi_comandi()
+        if comandi:
+            MERGE = False
         for t in comandi:
             t = BOTTONI.get(norm(t), t)
             print(f"[comando] {t.split()[0]}")
@@ -510,6 +551,9 @@ def main():
         salva_stato(st)
         if ultimo is not None:
             tg("getUpdates", offset=ultimo + 1, timeout=0)
+
+    if a.solo_comandi:
+        return
 
     promemoria_scadenza(st, oggi)
 
