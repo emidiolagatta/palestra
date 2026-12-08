@@ -4,7 +4,9 @@ from zoneinfo import ZoneInfo
 import urllib3.util.connection as _cn
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
+
 _cn.HAS_IPV6 = False  # i server di GitHub non raggiungono la palestra via IPv6
+
 BASE = "https://app.shaggyowl.com/funzioniapp/v407"
 TZ = ZoneInfo("Europe/Rome")
 NOMI_G = ["lun", "mar", "mer", "gio", "ven", "sab", "dom"]
@@ -530,9 +532,7 @@ def main():
     st["avvisi_scad"] = [k for k in st["avvisi_scad"] if k[:10] >= (oggi - timedelta(days=40)).isoformat()]
 
     s = requests.Session()
-        s.mount("https://", HTTPAdapter(max_retries=Retry(
-        total=3, connect=3, read=0, status=0, other=0,
-        backoff_factor=1, allowed_methods=None)))
+    s.mount("https://", HTTPAdapter(max_retries=Retry(total=3, connect=3, read=0, status=0, other=0, backoff_factor=1, allowed_methods=None)))
     try:
         sess, sede = login(s)
     except RuntimeError as e:
