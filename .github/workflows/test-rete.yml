@@ -1,0 +1,13 @@
+name: test-rete
+on:
+  workflow_dispatch:
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Prova connessioni
+        run: |
+          curl -4 -sS -m 15 -o /dev/null -w "Palestra IPv4: HTTP %{http_code}\n" https://app.shaggyowl.com/ || echo "Palestra IPv4: FALLITA"
+          curl -6 -sS -m 15 -o /dev/null -w "Palestra IPv6: HTTP %{http_code}\n" https://app.shaggyowl.com/ || echo "Palestra IPv6: FALLITA"
+          curl -4 -sS -m 15 -o /dev/null -w "Telegram IPv4: HTTP %{http_code}\n" https://api.telegram.org/ || echo "Telegram IPv4: FALLITA"
+          curl -4 -sS -m 15 -o /dev/null -w "Google IPv4: HTTP %{http_code}\n" https://www.google.com/ || echo "Google IPv4: FALLITA"
